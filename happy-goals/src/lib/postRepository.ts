@@ -1,54 +1,86 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { NewPost, Post, ReactionKey } from '../types';
 import { getDateKey } from './dailyGoals';
+import { getPhotoUrl } from './photoStorage';
+import { supabase } from './supabase';
 
-/** 画面はこのインターフェースだけを知っていればOK */
 export interface PostRepository {
   list(): Promise<Post[]>; // 新しい順
   add(input: NewPost): Promise<Post>;
   react(postId: string, key: ReactionKey): Promise<void>;
 }
 
-const STORAGE_KEY = 'posts:v1';
+// スタンプの数は、次の段階までは端末内に保存する
+const REACTION_KEY = 'reactions:v1';
+type ReactionMap = Record<string, Post['reactions']>;
 
-class LocalPostRepository implements PostRepository {
-  private async readAll(): Promise<Post[]> {
-    const raw = await AsyncStorage.getItem(STORAGE_KEY);
-    return raw ? (JSON.parse(raw) as Post[]) : [];
-  }
+async function readReactions(): Promise<ReactionMap> {
+  const raw = await AsyncStorage.getItem(REACTION_KEY);
+  return raw ? (JSON.parse(raw) as ReactionMap) : {};
+}
 
-  private async writeAll(posts: Post[]) {
-    await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(posts));
-  }
+const emptyReactions = () => ({ clap: 0, laugh: 0, sparkle: 0 });
 
+class SupabasePostRepository implements PostRepository {
   async list() {
-    const posts = await this.readAll();
-    return posts.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    const { data, error } = await supabase
+      .from('posts')
+      .select('*')
+      .order('created_at', { ascending: false });
+    if (error) throw error;
+
+    const reactions = await readReactions();
+
+    return Promise.all(
+      (data ?? []).map(async (row): Promise<Post> => ({
+        id: row.id,
+        goalId: row.goal_id,
+        goalTitle: row.goal_title,
+        category: row.category,
+        photoUri: await getPhotoUrl(row.photo_path),
+        memo: row.memo,
+        createdAt: row.created_at,
+        dateKey: row.date_key,
+        reactions: reactions[row.id] ?? emptyReactions(),
+      }))
+    );
   }
 
   async add(input: NewPost) {
-    const now = new Date();
-    const post: Post = {
-      ...input,
-      id: `${now.getTime()}-${Math.random().toString(36).slice(2, 8)}`,
-      createdAt: now.toISOString(),
-      dateKey: getDateKey(now),
-      reactions: { clap: 0, laugh: 0, sparkle: 0 },
+    const { data, error } = await supabase
+      .from('posts')
+      .insert({
+        goal_id: input.goalId,
+        goal_title: input.goalTitle,
+        category: input.category,
+        photo_path: input.photoUri, // photoStorageが返した「パス」が入る
+        memo: input.memo,
+        date_key: getDateKey(),
+      })
+      .select()
+      .single();
+    if (error) throw error;
+
+    return {
+      id: data.id,
+      goalId: data.goal_id,
+      goalTitle: data.goal_title,
+      category: data.category,
+      photoUri: await getPhotoUrl(data.photo_path),
+      memo: data.memo,
+      createdAt: data.created_at,
+      dateKey: data.date_key,
+      reactions: emptyReactions(),
     };
-    const posts = await this.readAll();
-    await this.writeAll([post, ...posts]);
-    return post;
   }
 
   async react(postId: string, key: ReactionKey) {
-    const posts = await this.readAll();
-    const target = posts.find((p) => p.id === postId);
-    if (target) {
-      target.reactions[key] += 1;
-      await this.writeAll(posts);
-    }
+    const reactions = await readReactions();
+    const current = reactions[postId] ?? emptyReactions();
+    current[key] += 1;
+    reactions[postId] = current;
+    await AsyncStorage.setItem(REACTION_KEY, JSON.stringify(reactions));
   }
 }
 
-// 将来ここを new SupabasePostRepository() に差し替える
-export const postRepository: PostRepository = new LocalPostRepository();
+export const postRepository: PostRepository = new SupabasePostRepository();

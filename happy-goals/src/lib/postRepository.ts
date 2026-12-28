@@ -5,12 +5,14 @@ import { getPhotoUrl } from './photoStorage';
 import { supabase } from './supabase';
 
 export interface PostRepository {
-  list(): Promise<Post[]>; // 新しい順
+  list(): Promise<Post[]>; // 自分の投稿（listMineと同じ）
+  listMine(): Promise<Post[]>; // 自分の投稿（新しい順）
+  listFriendsToday(): Promise<Post[]>; // 友達の今日の投稿（新しい順）
   add(input: NewPost): Promise<Post>;
   react(postId: string, key: ReactionKey): Promise<void>;
 }
 
-// スタンプの数は、次の段階までは端末内に保存する
+// スタンプの数は、次の段階（③）までは端末内に保存する
 const REACTION_KEY = 'reactions:v1';
 type ReactionMap = Record<string, Post['reactions']>;
 
@@ -21,29 +23,79 @@ async function readReactions(): Promise<ReactionMap> {
 
 const emptyReactions = () => ({ clap: 0, laugh: 0, sparkle: 0 });
 
+async function myId(): Promise<string> {
+  const { data, error } = await supabase.auth.getUser();
+  if (error || !data.user) throw new Error('ログインが必要です');
+  return data.user.id;
+}
+
+async function rowToPost(
+  row: any,
+  reactions: ReactionMap,
+  names: Record<string, string>
+): Promise<Post> {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    authorName: names[row.user_id],
+    goalId: row.goal_id,
+    goalTitle: row.goal_title,
+    category: row.category,
+    photoUri: await getPhotoUrl(row.photo_path),
+    memo: row.memo,
+    createdAt: row.created_at,
+    dateKey: row.date_key,
+    reactions: reactions[row.id] ?? emptyReactions(),
+  };
+}
+
 class SupabasePostRepository implements PostRepository {
   async list() {
+    return this.listMine();
+  }
+
+  async listMine() {
+    const uid = await myId();
     const { data, error } = await supabase
       .from('posts')
       .select('*')
+      .eq('user_id', uid)
       .order('created_at', { ascending: false });
     if (error) throw error;
 
     const reactions = await readReactions();
+    return Promise.all((data ?? []).map((row) => rowToPost(row, reactions, {})));
+  }
 
-    return Promise.all(
-      (data ?? []).map(async (row): Promise<Post> => ({
-        id: row.id,
-        goalId: row.goal_id,
-        goalTitle: row.goal_title,
-        category: row.category,
-        photoUri: await getPhotoUrl(row.photo_path),
-        memo: row.memo,
-        createdAt: row.created_at,
-        dateKey: row.date_key,
-        reactions: reactions[row.id] ?? emptyReactions(),
-      }))
-    );
+  async listFriendsToday() {
+    const uid = await myId();
+    // 自分が今日まだ投稿していなければ、サーバー側のルールで空が返る
+    const { data, error } = await supabase
+      .from('posts')
+      .select('*')
+      .neq('user_id', uid)
+      .eq('date_key', getDateKey())
+      .order('created_at', { ascending: false });
+    if (error) throw error;
+
+    const rows = data ?? [];
+    if (rows.length === 0) return [];
+
+    // 投稿者の表示名をまとめて取得
+    const ids = [...new Set(rows.map((r) => r.user_id as string))];
+    const { data: profs, error: e2 } = await supabase
+      .from('profiles')
+      .select('id, display_name')
+      .in('id', ids);
+    if (e2) throw e2;
+
+    const names: Record<string, string> = {};
+    (profs ?? []).forEach((p) => {
+      names[p.id as string] = p.display_name as string;
+    });
+
+    const reactions = await readReactions();
+    return Promise.all(rows.map((row) => rowToPost(row, reactions, names)));
   }
 
   async add(input: NewPost) {
@@ -61,17 +113,7 @@ class SupabasePostRepository implements PostRepository {
       .single();
     if (error) throw error;
 
-    return {
-      id: data.id,
-      goalId: data.goal_id,
-      goalTitle: data.goal_title,
-      category: data.category,
-      photoUri: await getPhotoUrl(data.photo_path),
-      memo: data.memo,
-      createdAt: data.created_at,
-      dateKey: data.date_key,
-      reactions: emptyReactions(),
-    };
+    return rowToPost(data, {}, {});
   }
 
   async react(postId: string, key: ReactionKey) {

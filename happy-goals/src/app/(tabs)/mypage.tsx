@@ -1,4 +1,5 @@
 import { useFocusEffect } from 'expo-router';
+import { AccountBar } from '../../components/AccountBar';
 import { useCallback, useMemo, useState } from 'react';
 import {
   Image,
@@ -91,6 +92,7 @@ export default function MyPageScreen() {
     <SafeAreaView style={styles.safe}>
       <ScrollView contentContainerStyle={styles.container}>
         <Text style={styles.title}>マイページ</Text>
+        <AccountBar />
 
         {/* 成績 */}
         <View style={styles.statsRow}>
